@@ -213,6 +213,14 @@ public:
       return;
     }
 
+    // Convert from the pixel format that the image really has
+    m_sws_context = sws_getCachedContext(
+      m_sws_context,
+      m_avframe_device->width, m_avframe_device->height,
+      (AVPixelFormat)m_avframe_device->format,
+      m_avframe_rgb->width, m_avframe_rgb->height, (AVPixelFormat)m_avframe_rgb->format,
+      SWS_FAST_BILINEAR, NULL, NULL, NULL);
+
     sws_scale(
       m_sws_context, m_avframe_device->data,
       m_avframe_device->linesize, 0, m_avframe_device->height,

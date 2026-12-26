@@ -129,6 +129,10 @@ ros2 run usb_cam usb_cam_node_exe --ros-args -p pixel_format:="test"
 Note: "test" here could be replaced with any non-supported pixel format string. The driver
 will detect if the given pixel format is supported or not.
 
+With `pixel_format` set to `raw_mjpeg` the driver hands the camera's JPEG on as it is, on
+`image_raw/compressed`. It publishes the decoded image on `image_raw` only while a node
+subscribes to it.
+
 More formats and conversions can be added, contributions welcome!
 
 ### Supported IO methods

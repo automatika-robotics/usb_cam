@@ -44,11 +44,11 @@ UsbCamNode::UsbCamNode(const rclcpp::NodeOptions & node_options)
   m_camera(new usb_cam::UsbCam()),
   m_image_msg(new sensor_msgs::msg::Image()),
   m_compressed_img_msg(nullptr),
-  m_image_publisher(std::make_shared<image_transport::CameraPublisher>(
-      image_transport::create_camera_publisher(this, BASE_TOPIC_NAME,
-      rclcpp::QoS {100}.get_rmw_qos_profile()))),
+  m_image_publisher(nullptr),
   m_compressed_image_publisher(nullptr),
   m_compressed_cam_info_publisher(nullptr),
+  m_decoded_image_publisher(nullptr),
+  m_mjpeg_decoder(nullptr),
   m_parameters(),
   m_camera_info_msg(new sensor_msgs::msg::CameraInfo()),
   m_service_capture(
@@ -182,9 +182,9 @@ void UsbCamNode::init()
     RCLCPP_WARN(this->get_logger(), "Skipping V4L2 device availability check by request.");
   }
 
-  // if pixel format is equal to 'mjpeg', i.e. raw mjpeg stream, initialize compressed image message
-  // and publisher
-  if (m_parameters.pixel_format_name == "mjpeg") {
+  // if pixel format is equal to 'raw_mjpeg', i.e. raw mjpeg stream, initialize compressed image
+  // message and publisher, and a publisher of the decoded image for those who subscribe to it
+  if (m_parameters.pixel_format_name == "raw_mjpeg") {
     m_compressed_img_msg.reset(new sensor_msgs::msg::CompressedImage());
     m_compressed_img_msg->header.frame_id = m_parameters.frame_id;
     m_compressed_image_publisher =
@@ -193,6 +193,19 @@ void UsbCamNode::init()
     m_compressed_cam_info_publisher =
       this->create_publisher<sensor_msgs::msg::CameraInfo>(
       "camera_info", rclcpp::QoS(100));
+    m_decoded_image_publisher =
+      this->create_publisher<sensor_msgs::msg::Image>(BASE_TOPIC_NAME, rclcpp::QoS(100));
+    formats::format_arguments_t decoder_args;
+    decoder_args.name = "mjpeg2rgb";
+    decoder_args.width = m_parameters.image_width;
+    decoder_args.height = m_parameters.image_height;
+    decoder_args.pixels = m_parameters.image_width * m_parameters.image_height;
+    decoder_args.av_device_format_str = m_parameters.av_device_format;
+    m_mjpeg_decoder.reset(new formats::MJPEG2RGB(decoder_args));
+  } else {
+    m_image_publisher = std::make_shared<image_transport::CameraPublisher>(
+      image_transport::create_camera_publisher(
+        this, BASE_TOPIC_NAME, rclcpp::QoS {100}.get_rmw_qos_profile()));
   }
 
   m_image_msg->header.frame_id = m_parameters.frame_id;
@@ -410,14 +423,18 @@ bool UsbCamNode::take_and_send_image()
 
 bool UsbCamNode::take_and_send_image_mjpeg()
 {
-  // Only resize if required
-  if (sizeof(m_compressed_img_msg->data) != m_camera->get_image_size_in_bytes()) {
-    m_compressed_img_msg->format = "jpeg";
-    m_compressed_img_msg->data.resize(m_camera->get_image_size_in_bytes());
-  }
+  // Make room for the largest image, the last one may have been smaller
+  m_compressed_img_msg->format = "jpeg";
+  m_compressed_img_msg->data.resize(m_camera->get_image_size_in_bytes());
 
   // grab the image, pass image msg buffer to fill
   m_camera->get_image(reinterpret_cast<char *>(&m_compressed_img_msg->data[0]));
+
+  // Keep only the bytes of this image
+  m_compressed_img_msg->data.resize(m_camera->get_image_bytes_used());
+  if (m_compressed_img_msg->data.empty()) {
+    return false;
+  }
 
   auto stamp = m_camera->get_image_timestamp();
   m_compressed_img_msg->header.stamp.sec = stamp.tv_sec;
@@ -425,6 +442,22 @@ bool UsbCamNode::take_and_send_image_mjpeg()
 
   *m_camera_info_msg = m_camera_info->getCameraInfo();
   m_camera_info_msg->header = m_compressed_img_msg->header;
+
+  // Decode the image only while somebody subscribes to the decoded topic
+  if (m_decoded_image_publisher->get_subscription_count() > 0 ||
+    m_decoded_image_publisher->get_intra_process_subscription_count() > 0)
+  {
+    m_image_msg->header = m_compressed_img_msg->header;
+    m_image_msg->width = m_camera->get_image_width();
+    m_image_msg->height = m_camera->get_image_height();
+    m_image_msg->encoding = m_mjpeg_decoder->ros();
+    m_image_msg->step =
+      m_image_msg->width * m_mjpeg_decoder->channels() * m_mjpeg_decoder->byte_depth();
+    m_image_msg->data.resize(m_image_msg->step * m_image_msg->height);
+    const char * jpeg = reinterpret_cast<const char *>(&m_compressed_img_msg->data[0]);
+    char * decoded = reinterpret_cast<char *>(&m_image_msg->data[0]);
+    m_mjpeg_decoder->convert(jpeg, decoded, static_cast<int>(m_compressed_img_msg->data.size()));
+  }
 
   return true;
 }
@@ -448,7 +481,7 @@ void UsbCamNode::update()
     // If the camera exposure longer higher than the framerate period
     // then that caps the framerate.
     // auto t0 = now();
-    bool isSuccessful = (m_parameters.pixel_format_name == "mjpeg") ?
+    bool isSuccessful = m_compressed_image_publisher ?
       take_and_send_image_mjpeg() :
       take_and_send_image();
     if (!isSuccessful) {
@@ -459,9 +492,17 @@ void UsbCamNode::update()
 
 void UsbCamNode::publish()
 {
-  if (m_parameters.pixel_format_name == "mjpeg") {
+  if (m_compressed_image_publisher) {
+    // Publish nothing until an image was taken
+    if (m_compressed_img_msg->data.empty()) {
+      return;
+    }
     m_compressed_image_publisher->publish(*m_compressed_img_msg);
     m_compressed_cam_info_publisher->publish(*m_camera_info_msg);
+    // Publish the decoded image only when it is of this same image
+    if (m_image_msg->header.stamp == m_compressed_img_msg->header.stamp) {
+      m_decoded_image_publisher->publish(*m_image_msg);
+    }
   } else {
     m_image_publisher->publish(*m_image_msg, *m_camera_info_msg);
   }

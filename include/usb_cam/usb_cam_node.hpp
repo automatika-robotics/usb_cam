@@ -85,6 +85,8 @@ public:
   std::shared_ptr<image_transport::CameraPublisher> m_image_publisher;
   rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr m_compressed_image_publisher;
   rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr m_compressed_cam_info_publisher;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr m_decoded_image_publisher;
+  std::unique_ptr<formats::MJPEG2RGB> m_mjpeg_decoder;
 
   parameters_t m_parameters;
 

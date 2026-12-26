@@ -37,6 +37,7 @@ extern "C" {
 #include <fcntl.h>  // for O_* constants and open()
 }
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <iostream>
@@ -81,9 +82,13 @@ void UsbCam::process_image(const char * src, char * & dest, const int & bytes_us
   // TODO(flynneva): could we skip the copy here somehow?
   // If no conversion required, just copy the image from V4L2 buffer
   if (m_image.pixel_format->requires_conversion() == false) {
-    memcpy(dest, src, m_image.size_in_bytes);
+    // Copy only the bytes of a compressed image, its length changes with every image
+    m_image.bytes_used = m_image.pixel_format->v4l2() == V4L2_PIX_FMT_MJPEG ?
+      std::min(static_cast<size_t>(bytes_used), m_image.size_in_bytes) : m_image.size_in_bytes;
+    memcpy(dest, src, m_image.bytes_used);
   } else {
     m_image.pixel_format->convert(src, dest, bytes_used);
+    m_image.bytes_used = m_image.size_in_bytes;
   }
 }
 
@@ -440,6 +445,13 @@ void UsbCam::init_device()
     throw strerror(errno);
   }
 
+  // Make room for the largest compressed image that the device can send
+  if (m_image.pixel_format->v4l2() == V4L2_PIX_FMT_MJPEG &&
+    !m_image.pixel_format->requires_conversion() && m_image.v4l2_fmt.fmt.pix.sizeimage > 0)
+  {
+    m_image.size_in_bytes = m_image.v4l2_fmt.fmt.pix.sizeimage;
+  }
+
   struct v4l2_streamparm stream_params;
   memset(&stream_params, 0, sizeof(stream_params));
   stream_params.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -548,6 +560,7 @@ char * UsbCam::get_image()
     return nullptr;
   }
   // grab the image
+  m_image.bytes_used = 0;
   grab_image();
   return m_image.data;
 }
@@ -562,6 +575,7 @@ void UsbCam::get_image(char * destination)
   // Set the destination pointer to be filled
   m_image.data = destination;
   // grab the image
+  m_image.bytes_used = 0;
   grab_image();
 }
 
